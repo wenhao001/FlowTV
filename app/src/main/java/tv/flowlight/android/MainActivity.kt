@@ -1169,18 +1169,88 @@ class MainActivity : Activity() {
                 val key=src.key+".hiddenLive"
                 val hidden=prefs.getStringSet(key,null).orEmpty().toMutableSet()
                 val delimiter=groupDelimiter(src)
-                val groups=counts.keys.sortedBy{GroupPath.parts(it,delimiter).joinToString(" › ")}
-                val labels=groups.map{g->GroupPath.parts(g,delimiter).joinToString("  ›  "){it.substringBefore(GroupPath.ID)}+"   ·   "+counts[g]}.toTypedArray()
-                val checked=BooleanArray(groups.size){groups[it] in hidden}
+                val groups=counts.keys
+                val expanded=mutableSetOf<String>()
+                val tree=GroupTree(counts,delimiter,expanded)
+                fun rows()=tree.visible().drop(1).dropLast(1)
+                var visible=rows()
+                fun leaves(n:GroupTree.Node):List<String> =
+                    n.raw?.let{listOf(it)} ?: n.children.values.flatMap{leaves(it)}
+                val members=visible.flatMap{n->
+                    fun collect(node:GroupTree.Node):List<Pair<GroupTree.Node,List<String>>> =
+                        listOf(node to leaves(node))+node.children.values.flatMap{collect(it)}
+                    collect(n)
+                }.toMap()
+                val list=ListView(this)
+                fun redraw(node:GroupTree.Node?=null){
+                    val offset=list.getChildAt(visible.indexOf(node)-list.firstVisiblePosition)?.top
+                    visible=rows()
+                    (list.adapter as BaseAdapter).notifyDataSetChanged()
+                    if(node!=null)list.setSelectionFromTop(visible.indexOf(node),offset?:list.height/3)
+                }
+                fun toggle(n:GroupTree.Node){
+                    val ids=members.getValue(n)
+                    if(ids.all{it in hidden})hidden.removeAll(ids.toSet()) else hidden.addAll(ids)
+                    redraw(n)
+                }
+                val unit=this@MainActivity.resources.displayMetrics.density
+                list.adapter=object:BaseAdapter(){
+                    override fun getCount()=visible.size
+                    override fun getItem(i:Int)=visible[i]
+                    override fun getItemId(i:Int)=i.toLong()
+                    override fun getView(i:Int,recycled:View?,parent:ViewGroup):View{
+                        val n=visible[i]
+                        val ids=members.getValue(n)
+                        val total=ids.count{it in hidden}
+                        val mark=when(total){0->"□";ids.size->"☑";else->"⊟"}
+                        val branch=n.children.isNotEmpty()
+                        val row=LinearLayout(parent.context)
+                        row.setPadding(((12+14*(n.depth-1).coerceIn(0,5))*unit).toInt(),0,(12*unit).toInt(),0)
+                        fun cell(label:String,weight:Float,width:Int,action:()->Unit){
+                            val t=TextView(parent.context)
+                            t.text=label
+                            t.textSize=17f
+                            t.gravity=if(weight>0)Gravity.CENTER_VERTICAL else Gravity.CENTER
+                            t.setSingleLine()
+                            t.ellipsize=TextUtils.TruncateAt.END
+                            t.setOnClickListener{action()}
+                            t.isFocusable=false
+                            row.addView(t,LinearLayout.LayoutParams((width*unit).toInt(),(48*unit).toInt(),weight))
+                        }
+                        cell(mark,0f,48){toggle(n)}
+                        fun open(){if(branch)redraw(tree.enter(n,false)) else toggle(n)}
+                        cell(n.name+"   ·   "+n.count,1f,0){open()}
+                        if(branch){
+                            cell("$total/"+ids.size,0f,92){toggle(n)}
+                            cell(if(n.key in expanded)"▾" else "▸",0f,48){open()}
+                        }
+                        return row
+                    }
+                }
+                list.setOnItemClickListener{_,_,i,_->toggle(visible[i])}
+                list.setOnKeyListener{_,code,event->
+                    val n=visible.getOrNull(list.selectedItemPosition)
+                    if(n==null || event.action!=KeyEvent.ACTION_DOWN)false
+                    else when(code){
+                        KeyEvent.KEYCODE_DPAD_RIGHT->if(n.children.isEmpty())false else {redraw(tree.enter(n,true));true}
+                        KeyEvent.KEYCODE_DPAD_LEFT->tree.up(n)?.let{redraw(it);true}?:false
+                        KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_DPAD_CENTER->{
+                            if(event.repeatCount==0)toggle(n)
+                            true
+                        }
+                        else->false
+                    }
+                }
                 val dialog=AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("隐藏直播分组 · 勾选后隐藏")
-                    .setMultiChoiceItems(labels,checked){_,i,on->if(on)hidden.add(groups[i]) else hidden.remove(groups[i])}
+                    .setTitle("隐藏直播分组 · 确定勾选，左右展开收起")
+                    .setView(list)
                     .setNeutralButton("全部显示",null).setNegativeButton("取消",null)
                     .setPositiveButton("保存",null).create()
                 dialog.setOnShowListener{
+                    list.requestFocus()
                     dialog.getButton(-3).setOnClickListener{
                         hidden.clear()
-                        groups.indices.forEach{i->dialog.listView.setItemChecked(i,false)}
+                        redraw()
                     }
                     dialog.getButton(-1).setOnClickListener{
                         if(groups.all{it in hidden}){notifyUser("请至少保留一个可见分组");return@setOnClickListener}
