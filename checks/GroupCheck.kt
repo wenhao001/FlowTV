@@ -32,5 +32,11 @@ fun main() {
     check(first.name=="UK")
     check(movies.enter(first,true).raw==flat.keys.first())
     check(movies.up(first)===first)
+    val italy = "EU / IT / BAMBINI"
+    val hierarchy = GroupTree(mapOf(italy to 3, "EU / PT / SPORT" to 2),"auto",mutableSetOf())
+    val cartoons = hierarchy.reveal(italy)
+    check(cartoons.path=="EU  ›  IT  ›  BAMBINI")
+    check(hierarchy.up(cartoons)?.name=="IT" && cartoons !in hierarchy.visible())
+    check(GroupPath.parts("VOD | MULTI-LANG - NEW RELEASES","vodAuto")==listOf("VOD","MULTI-LANG","NEW RELEASES"))
     println("Group navigation OK")
 }

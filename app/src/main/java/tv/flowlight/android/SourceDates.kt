@@ -42,15 +42,17 @@ internal class SourceDates(context: Context, private val changed: () -> Unit) {
         return if (k in retry) "$label · 缓存" else label
     }
 
-    fun refresh(src:Source) {
+    fun refresh(src:Source,diagnose:((String)->Unit)?=null) {
         val k = src.key
         if (!src.xtream || pool.isShutdown || k in pending) return
         pending[k] = src
         pool.execute {
-            val result = runCatching { src.expiry() }.getOrNull()
+            var report="账号接口未返回有效状态"
+            val result = runCatching { src.expiry(if(diagnose==null) null else {line -> report=line}) }.getOrNull()
             main.post {
                 if (!pool.isShutdown && pending[k] === src) {
                     pending.remove(k)
+                    diagnose?.invoke(report)
                     if (result == null) retry[k] = System.currentTimeMillis()+60000L
                     else {
                         retry.remove(k)

@@ -67,13 +67,13 @@ internal class Vault(context: Context) {
     }
     fun toggle(owner: String, item: Entry): Boolean {
         val old = saved(owner, true)
-        val others = old.filterNot { it.url == item.url }
+        val others = old.filterNot { item.hasLine(it.url) }
         val add = old.size == others.size
         storeItems(owner + ".stars", if (add) listOf(item) + others else others)
         return add
     }
     fun record(owner: String, item: Entry) {
-        val rest = saved(owner, false).filterNot { it.url == item.url }
+        val rest = saved(owner, false).filterNot { item.hasLine(it.url) }
         storeItems(owner + ".history", listOf(item) + rest.take(99),true)
     }
     fun rememberLive(owner:String, item:Entry) {
@@ -105,7 +105,7 @@ internal class Vault(context: Context) {
 internal class Entry(val title: String, val url: String = "", val group: String = "",
                      val live: Boolean = false, val series: String = "", val guideId: String = "",
                      val poster:String = "", val meta:String = "", val mediaId:String = "",
-                     val season:Int = 0, val episode:Int = 0,val watchedAt:Long=0)
+                     val season:Int = 0, val episode:Int = 0,val watchedAt:Long=0, val tmdb:String="", val versions:List<Entry> = emptyList())
 
 internal class Source private constructor(
     val raw: String, val http: Boolean, val xtream: Boolean, private val base: String,
@@ -115,6 +115,12 @@ internal class Source private constructor(
     private var alias = ""
     internal var guideUrls = ""
         private set
+    fun detailFields(reveal:Boolean):List<Pair<String,String>> {
+        if(xtream) return listOf("服务器 URL" to base, "用户名" to user,
+            "密码" to if(reveal) password else "••••••••")
+        val uri=Uri.parse(raw)
+        return listOf("订阅 URL" to if(reveal) raw else (uri.scheme+"://"+uri.authority+"/…"))
+    }
     fun config() = JSONObject().put("url", raw).put("http", http).put("m3u", !xtream)
         .put("alias", alias).put("guides", guideUrls)
     val label get() = alias.ifBlank { fallbackLabel }
@@ -144,14 +150,32 @@ internal class Source private constructor(
         }
     }
 
-    internal fun <T> read(address: String, parse: (InputStream) -> T): T {
+    fun playbackError(response:androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException):String {
+        val body=response.responseBody.let { String(it,0,minOf(4096,it.size),Charsets.UTF_8) }.trim()
+        val json=runCatching { JSONObject(body) }.getOrNull()
+        val reason=when {
+            json!=null -> listOf("message","error_description","detail","error","reason","msg").firstNotNullOfOrNull {
+                (json.opt(it) as? String)?.takeIf(String::isNotBlank)
+            } ?: json.optJSONObject("error")?.optString("message")
+            body.startsWith("<") -> Regex("(?is)<(?:h1|title)[^>]*>(.*?)</(?:h1|title)>").find(body)?.groupValues?.get(1)
+            body.startsWith("{") || body.startsWith("[") || body.contains('�') -> null
+            else -> body
+        }
+        var text=reason?.takeIf {it.isNotBlank()} ?: response.responseMessage.orEmpty()
+        text=text.replace(Regex("""(?i)https?://\S+|/\S+/\S+|(?:username|password|token|authorization|cookie)\s*[:=].*"""),"***")
+        for(value in listOf(user,password).filter { it.isNotEmpty() }.sortedByDescending {it.length}) {
+            text=text.replace(Uri.encode(value),"***").replace(value,"***")
+        }
+        return text.replace(Regex("""<[^>]*>|[\p{C}\s]+""")," ").trim().take(100).ifBlank { "未返回具体原因" }
+    }
+    internal fun <T> read(address: String, thumbnail:Boolean=false, parse: (InputStream) -> T): T {
         var url = URL(address)
         repeat(5) {
             check(url.protocol == "https" || (http && url.protocol == "http"))
             val conn = url.openConnection() as HttpURLConnection
             try {
-                conn.connectTimeout = 8000
-                conn.readTimeout = 16000
+                conn.connectTimeout = if(thumbnail) 3500 else 8000
+                conn.readTimeout = if(thumbnail) 5500 else 16000
                 conn.instanceFollowRedirects = false
                 conn.setRequestProperty("User-Agent", "FlowTV/0.2")
                 when (conn.responseCode) {
@@ -177,11 +201,32 @@ internal class Source private constructor(
         return builder.build().toString()
     }
 
-    fun expiry(): Expiry {
+    fun expiry(diagnose:((String)->Unit)?=null): Expiry {
         require(xtream)
         return read(api("")) { input ->
             val info = JSONObject(input.bufferedReader().readText()).getJSONObject("user_info")
             val status = info.optString("status")
+            if(diagnose!=null) {
+                val auth=info.optInt("auth",-1)
+                val used=info.optInt("active_cons",-1)
+                val limit=info.optInt("max_connections",-1)
+                val allowed=info.optJSONArray("allowed_output_formats")
+                val formats=if(allowed==null) emptyList() else (0 until allowed.length()).map {allowed.optString(it).lowercase()}
+                val state=when {
+                    Expiry.parse(info.optString("exp_date"),status).isExpired() -> "账号已过期"
+                    auth==0 -> "账号未授权"
+                    status.equals("Banned",true) || status.equals("Disabled",true) -> "账号停用"
+                    auth==1 && status.equals("Active",true) -> "账号正常"
+                    else -> "授权状态未知"
+                }
+                val count=if(used>=0 && limit>0) "连接 $used/$limit"+if(used>=limit) " 已满" else "" else "连接数未知"
+                val format=when {
+                    formats.isEmpty() -> "格式未知"
+                    "ts" in formats || "mpegts" in formats -> "支持 TS"
+                    else -> "未列出 TS"
+                }
+                diagnose("$state · $count · $format")
+            }
             check(info.optInt("auth",1) != 0 || status.equals("Expired",true) || info.optLong("exp_date") > 0)
             Expiry.parse(info.optString("exp_date"),status)
         }
@@ -232,7 +277,7 @@ internal class Source private constructor(
         }
     }
 
-    private val fields = setOf("cover","stream_icon","rating","year","releaseDate","release_date","genre","epg_channel_id","parent_id", "category_id", "category_name", "stream_id", "series_id", "name", "container_extension")
+    private val fields = setOf("tmdb","tmdb_id","cover","stream_icon","rating","year","releaseDate","release_date","genre","epg_channel_id","parent_id", "category_id", "category_name", "stream_id", "series_id", "name", "container_extension")
     private fun stream(type: String, id: String, ext: String): String {
         require(id.matches(Regex("[0-9]+")))
         val suffix = ext.takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) } ?: "mp4"
@@ -281,7 +326,7 @@ internal class Source private constructor(
         return groups.map { (id,item) -> Entry(item.title,group=id,meta=paths.getValue(id)) } + Entry(if (series) "全部剧集" else "全部电影")
     }
 
-    fun vodItems(series:Boolean, category:Entry):List<Entry> {
+    fun vodItems(series:Boolean, category:Entry, query:String="", firstPage:(List<Entry>)->Unit = {}):List<Entry> {
         val endpoint = Uri.parse(api(if (series) "get_series" else "get_vod_streams")).buildUpon()
         if (category.group.isNotEmpty()) endpoint.appendQueryParameter("category_id",category.group)
         val entries = arrayListOf<Entry>()
@@ -289,13 +334,16 @@ internal class Source private constructor(
             val id = row[if (series) "series_id" else "stream_id"] ?: return@rows
             if (id.isEmpty() || !id.all { it in '0'..'9' }) return@rows
             val name = row["name"].orEmpty().ifBlank { id }
+            if(query.isNotEmpty() && !name.contains(query,true)) return@rows
             val cover = (if (series) row["cover"] else row["stream_icon"]).orEmpty()
             val rating = row["rating"].orEmpty().takeIf { (it.toDoubleOrNull() ?: 0.0)>0 }
             val year = (row["year"] ?: row["releaseDate"] ?: row["release_date"]).orEmpty().take(4)
             val meta = listOfNotNull(year.takeIf { it.length==4 && it.all(Char::isDigit) },
                 rating?.let { "★ $it" },row["genre"]?.takeIf { it.isNotBlank() }).joinToString("   ·   ")
             entries += Entry(name, if (series) "" else stream("movie",id,row["container_extension"].orEmpty()),
-                series=if(series) id else "", poster=cover, meta=meta, mediaId=id)
+                series=if(series) id else "", poster=cover, meta=meta, mediaId=id,
+                tmdb=(row["tmdb_id"] ?: row["tmdb"])?.toLongOrNull()?.takeIf {it>0}?.toString().orEmpty())
+            if (entries.size == 30) firstPage(entries.toList())
         }
         return entries
     }
@@ -334,8 +382,9 @@ internal class Source private constructor(
                     if (!id.all { it in '0'..'9' }) return
                     val season = value.optInt("season",value.optInt("season_number",fallback))
                     val num = value.optInt("episode_num",value.optInt("episode_number",0))
-                    val name = value.optString("title").ifBlank { show.title }
+                    val rawTitle = value.optString("title").trim()
                     val prefix = if (num>0) "第 ${num} 集  " else ""
+                    val name=rawTitle.removePrefix(prefix.trim()).trim().ifBlank {show.title}
                     result.add(Entry("第 ${season} 季 · $prefix$name",
                         stream("series",id,value.optString("container_extension")),poster=show.poster,meta=show.meta,season=season,episode=num))
                 }

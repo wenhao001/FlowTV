@@ -11,7 +11,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class LiveCatalog(context: Context, private val vault: Vault) :
     SQLiteOpenHelper(context, "live.db", null, 1) {
-    data class Snapshot(val items: List<Entry>, val time: Long) {
+    class Snapshot(raw: List<Entry>, val time: Long) {
+        val items=LiveChannels.merge(raw)
         val expired get() = System.currentTimeMillis() - time !in 0L until 6 * 3600000L
     }
     override fun onCreate(db: SQLiteDatabase) {

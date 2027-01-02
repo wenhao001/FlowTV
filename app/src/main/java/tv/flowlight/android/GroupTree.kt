@@ -27,12 +27,13 @@ internal object GroupPath {
         }
     }
     fun parts(raw: String, delimiter: String): List<String> {
-        if (SEP in raw) return raw.split(SEP)
+        if (SEP in raw) return if(delimiter=="vodAuto" || delimiter=="auto" || delimiter.startsWith("multi:"))raw.split(SEP).flatMap{parts(it,delimiter)} else raw.split(SEP)
         val label = raw.substringBefore(ID)
         val split = when (delimiter) {
-            "auto" -> label.split('|','›','＞','>')
+            "vodAuto" -> label.split(Regex("""[|｜›＞>]|\s+[-–—]\s+"""))
+            "auto" -> label.split(Regex("""[|｜›＞>]|\s+/\s+"""))
             "" -> listOf(label)
-            else -> label.split(delimiter)
+            else -> if(delimiter.startsWith("multi:"))label.split(*delimiter.drop(6).split(Regex("""\s+""")).filter{it.isNotBlank()}.sortedByDescending{it.length}.toTypedArray()) else label.split(delimiter)
         }.map { it.trim() }.filter { it.isNotEmpty() }
         if (split.size !in 2..64) return listOf(raw)
         return split.dropLast(1) + (split.last() + raw.removePrefix(label))
